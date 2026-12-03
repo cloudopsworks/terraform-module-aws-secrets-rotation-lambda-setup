@@ -5,10 +5,10 @@
 # Set vpc_module_enabled=false during scaffold to supply vpc inputs manually from this file.
 #
 settings:
-  type: postgres # (Required) Rotation target. Valid values: postgres, mysql, mariadb, mssql, mongodb, mongodbatlas, oracle, db2, openai, openrouter.
+  type: postgres # (Required) Rotation target. Valid values: postgres, mysql, mariadb, mssql, mongodb, mongodbatlas, oracle, db2, openai, openrouter, iam_user.
   # description: "Secrets rotation lambda for the primary application database" # (Optional) Custom Lambda description. Default: Terraform builds one from type and multi_user.
-  # multi_user: false # (Optional) Enable alternating-users rotation strategy. Default: false. Must be false for API-key types.
-  # timeout: 60 # (Optional) Lambda timeout in seconds. Default: 60.
+  # multi_user: false # (Optional) Enable alternating-users rotation strategy. Default: false. Must be false for API-key types and iam_user.
+  # timeout: 60 # (Optional) Lambda timeout in seconds. Default: 60 (120 for iam_user).
   # memory_size: 128 # (Optional) Lambda memory size in MB. Default: 128.
   # python_version: "3.15" # (Optional) Python Lambda runtime (python<version>) and wheel ABI for Python-based types. Valid values: "3.12", "3.13", "3.14", "3.15". Default: "3.15". Quote the value so YAML keeps it a string. Ignored for mongodbatlas, which builds a static Go binary for provided.al2023.
   # password_length: 30 # (Optional) Generated password length. Default: 30. Use values >= 24.
@@ -46,6 +46,18 @@ settings:
   ##
   # OpenRouter external keys are not supported: never put an external API key in Terraform inputs.
   #
+  ## For type: iam_user, the Lambda rotates IAM user access keys stored in Secrets Manager by
+  ## terraform-module-aws-iam-user-groups (rotation.enabled). Secret JSON: user_name, access_key_id,
+  ## access_key_secret, ses_smtp_password, pgp. A bootstrap secret (access_key_id null) makes the
+  ## first rotation create the user's first key. Put the IAM module secret path in allowed_secrets,
+  ## e.g. arn:aws:secretsmanager:us-east-1:111122223333:secret:/platform/test/staging/iam-user/*
+  #
+  # iam_user: # (Required when type is iam_user) IAM user access key rotation settings.
+    # allowed_users: # (Required) IAM user ARNs or ARN patterns whose access keys the Lambda may create, deactivate and delete. Prefer a path-scoped pattern.
+      # - arn:aws:iam::111122223333:user/service/*
+    # previous_key_action: deactivate # (Optional) What finishSecret does with the superseded key. Valid values: deactivate, delete, keep (stays Active until the next rotation deletes it). Default: deactivate.
+    # test_max_attempts: 10 # (Optional) testSecret attempts while IAM propagates the new key. Default: 10.
+    # test_delay_seconds: 5 # (Optional) Seconds between testSecret attempts. Default: 5.
   # log_retention_days: 14 # (Optional) CloudWatch Logs retention in days. Default: 14.
   # logging: # (Optional) Lambda advanced logging configuration.
   #   log_format: JSON # (Optional) Log output format. Valid values: JSON, Text. Default: JSON.

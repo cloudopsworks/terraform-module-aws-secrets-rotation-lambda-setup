@@ -8,6 +8,8 @@
 #
 data "aws_caller_identity" "current" {}
 
+data "aws_partition" "current" {}
+
 data "aws_iam_policy_document" "assume_role" {
   statement {
     effect = "Allow"
@@ -102,8 +104,19 @@ data "aws_iam_policy_document" "allowed_secrets" {
     ]
     resources = var.settings.allowed_secrets
   }
+  # allowed_secrets for iam_user is usually ".../iam-user/*", which also matches the console
+  # password secrets of terraform-module-aws-iam-user-groups; the Lambda never needs those.
   dynamic "statement" {
-    for_each = local.api_key_rotation ? [] : [1]
+    for_each = local.iam_user_rotation ? [1] : []
+    content {
+      sid       = "DenyConsolePasswordSecrets"
+      effect    = "Deny"
+      actions   = ["secretsmanager:*"]
+      resources = ["arn:${data.aws_partition.current.partition}:secretsmanager:*:*:secret:*/iam-user/console-password/*"]
+    }
+  }
+  dynamic "statement" {
+    for_each = local.password_rotation ? [1] : []
     content {
       sid    = "RandomPassword"
       effect = "Allow"
@@ -223,4 +236,27 @@ resource "aws_iam_role_policy" "custom" {
   name   = "${local.function_name_short}-custom-policy"
   role   = aws_iam_role.default_lambda_function.name
   policy = data.aws_iam_policy_document.custom[0].json
+}
+
+data "aws_iam_policy_document" "iam_user_access_keys" {
+  count = local.iam_user_rotation ? 1 : 0
+
+  statement {
+    sid    = "ManageRotatedUserAccessKeys"
+    effect = "Allow"
+    actions = [
+      "iam:ListAccessKeys",
+      "iam:CreateAccessKey",
+      "iam:UpdateAccessKey",
+      "iam:DeleteAccessKey",
+    ]
+    resources = try(var.settings.iam_user.allowed_users, [])
+  }
+}
+
+resource "aws_iam_role_policy" "iam_user_access_keys" {
+  count  = local.iam_user_rotation ? 1 : 0
+  name   = "${local.function_name_short}-iam-user-keys-policy"
+  role   = aws_iam_role.default_lambda_function.name
+  policy = data.aws_iam_policy_document.iam_user_access_keys[0].json
 }
