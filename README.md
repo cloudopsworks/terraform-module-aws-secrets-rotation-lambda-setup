@@ -14,7 +14,7 @@
  [![Latest Release](https://img.shields.io/github/release/cloudopsworks/terraform-module-aws-secrets-rotation-lambda-setup.svg?style=for-the-badge)](https://github.com/cloudopsworks/terraform-module-aws-secrets-rotation-lambda-setup/releases/latest) [![Last Updated](https://img.shields.io/github/last-commit/cloudopsworks/terraform-module-aws-secrets-rotation-lambda-setup.svg?style=for-the-badge)](https://github.com/cloudopsworks/terraform-module-aws-secrets-rotation-lambda-setup/commits)
 
 
-Terraform module that packages and deploys an AWS Secrets Manager rotation Lambda for database credentials and OpenAI or OpenRouter API keys, with optional VPC attachment and IAM extensions.
+Terraform module that packages and deploys an AWS Secrets Manager rotation Lambda for database credentials, OpenAI or OpenRouter API keys, and IAM user access keys, with optional VPC attachment and IAM extensions.
 
 
 ---
@@ -44,7 +44,7 @@ We have [*lots of terraform modules*][terraform_modules] that are Open Source an
 
 ## Introduction
 
-This module creates the AWS Lambda function, execution role, CloudWatch log group, optional VPC networking, and supporting IAM policies required to run Secrets Manager rotation workflows. Database integrations use engine-specific dependencies and may support single-user or alternating-users patterns. OpenAI and OpenRouter API-key rotation is single-user only. For those integrations, supply an existing AWS Secrets Manager secret containing the upstream management credential by name or ARN. The module resolves its ARN and KMS key, injects the ARN into the Lambda environment, and grants read access; it does not create, populate, or manage that secret or its plaintext value. The rotated workload-key secret and its rotation schedule are managed separately.
+This module creates the AWS Lambda function, execution role, CloudWatch log group, optional VPC networking, and supporting IAM policies required to run Secrets Manager rotation workflows. Database integrations use engine-specific dependencies and may support single-user or alternating-users patterns. OpenAI and OpenRouter API-key rotation is single-user only. IAM user access key rotation (`iam_user`) alternates the user's two IAM key slots and pairs with [terraform-module-aws-iam-user-groups](https://github.com/cloudopsworks/terraform-module-aws-iam-user-groups). For those integrations, supply an existing AWS Secrets Manager secret containing the upstream management credential by name or ARN. The module resolves its ARN and KMS key, injects the ARN into the Lambda environment, and grants read access; it does not create, populate, or manage that secret or its plaintext value. The rotated workload-key secret and its rotation schedule are managed separately.
 
 ### Lambda runtimes and build host requirements
 
@@ -54,6 +54,7 @@ The deployment package is built on the machine running Terragrunt, then zipped a
 |---------------|----------------|-----------------------------------|
 | `postgres`, `mysql`, `mariadb`, `mssql` | `python3.15` by default; select `3.12`–`3.15` with `settings.python_version` | `pip3 install` of `cp<version>` x86_64 binary wheels (`manylinux_2_28` or `manylinux2014`) |
 | `openai`, `openrouter` | `python3.15` by default; select `3.12`–`3.15` with `settings.python_version` | None (standard library only) |
+| `iam_user` | `python3.15` by default; select `3.12`–`3.15` with `settings.python_version` | None (standard library and the runtime's boto3) |
 | `mongodbatlas` | `provided.al2023` (OS-only runtime) | `go build` of a static `linux/amd64` `bootstrap` binary (`CGO_ENABLED=0`, `-tags lambda.norpc`); requires Go 1.27 or newer, or `GOTOOLCHAIN=auto` |
 
 Types without bundled Lambda source (`mongodb`, `oracle`, `db2`, and any `multi_user: true` combination) fail at plan time instead of deploying a function that cannot import its handler.
@@ -180,79 +181,94 @@ inputs = {
 Example `inputs.yaml`:
 
 ```yaml
-# Module configuration
-# NOTE: When scaffolded with vpc_module_enabled=true (default), the vpc block in the generated
-# terragrunt.hcl is auto-wired from the VPC module dependency — the vpc section below is not used.
-# Set vpc_module_enabled=false during scaffold to supply vpc inputs manually from this file.
+## Module configuration.
+## Uncomment the keys you need. Keys left commented use the module defaults.
+#
 settings:
-  type: postgres # (Required) Rotation target. Valid values: postgres, mysql, mariadb, mssql, mongodb, mongodbatlas, oracle, db2, openai, openrouter.
-  description: "Secrets rotation lambda for the primary application database" # (Optional) Custom Lambda description. Default: Terraform builds one from type and multi_user.
-  multi_user: false # (Optional) Enable alternating-users rotation strategy. Default: false. Must be false for API-key types.
-  timeout: 60 # (Optional) Lambda timeout in seconds. Default: 60.
-  memory_size: 128 # (Optional) Lambda memory size in MB. Default: 128.
-  python_version: "3.15" # (Optional) Python Lambda runtime (python<version>) and wheel ABI for Python-based types. Valid values: "3.12", "3.13", "3.14", "3.15". Default: "3.15". Quote the value so YAML keeps it a string. Ignored for mongodbatlas, which builds a static Go binary for provided.al2023.
-  password_length: 30 # (Optional) Generated password length. Default: 30. Use values >= 24.
-  # For type: openai or openrouter, supply a pre-existing AWS Secrets Manager management secret.
-  # OpenAI accepts JSON {"api_key":"<admin management key>"}; organization_id is optional and must match the configured ID if present.
-  # Use exactly one credential field: api_key, admin_api_key, or management_api_key.
-  # OpenRouter requires JSON {"api_key":"<management key>"}. This module never manages either secret.
-  # Never put the management key value in Terraform inputs.
-  # Seed the external target secret separately. Both API-key providers require
-  # a versioned TFCONFIG with schema_version: 1 and an AWSCURRENT credential.
-  # A new admin/OpenRouter target has AWSCURRENT and TFBOOTSTRAP on the same version,
-  # holding api_key: null and api_key_id: "__CREATE_NEW__". A new OpenAI project
-  # target may use the same null/key-ID marker in its six-field project payload.
-  # Project bootstrap identity must match TFCONFIG; Lambda creates the first key.
-  # Lambda reads TFCONFIG,
-  # never writes either Terraform-owned label, and pins configuration and
-  # predecessor details in a Lambda-owned ROTATIONINTENT version until finish.
-  # Provider selection comes only from settings.type; no provider field is needed.
-  # This Lambda module never accepts a workload-key value. Legacy real-key project
-  # bootstraps remain supported; keyless bootstrap avoids Terraform-owned credentials.
+  type: postgres # (Required) Rotation target. Valid values: postgres, mysql, mariadb, mssql, mongodb, mongodbatlas, oracle, db2, openai, openrouter, iam_user.
+  # description: "Secrets rotation lambda for the primary application database" # (Optional) Custom Lambda description. Default: Terraform builds one from type and multi_user.
+  # multi_user: false # (Optional) Enable alternating-users rotation strategy. Default: false. Must be false for API-key types and iam_user.
+  # timeout: 60 # (Optional) Lambda timeout in seconds. Default: 60 (120 for iam_user).
+  # memory_size: 128 # (Optional) Lambda memory size in MB. Default: 128.
+  # python_version: "3.15" # (Optional) Python Lambda runtime (python<version>) and wheel ABI for Python-based types. Valid values: "3.12", "3.13", "3.14", "3.15". Default: "3.15". Quote the value so YAML keeps it a string. Ignored for mongodbatlas, which builds a static Go binary for provided.al2023.
+  # password_length: 30 # (Optional) Generated password length. Default: 30. Use values >= 24. Ignored for API-key types and iam_user.
+  ## For type: openai or openrouter, supply a pre-existing AWS Secrets Manager management secret.
+  ## OpenAI accepts JSON {"api_key":"<admin management key>"}; organization_id is optional and must match the configured ID if present.
+  ## Use exactly one credential field: api_key, admin_api_key, or management_api_key.
+  ## OpenRouter requires JSON {"api_key":"<management key>"}. This module never manages either secret.
+  ## Never put the management key value in Terraform inputs.
+  ## Seed the external target secret separately. Both API-key providers require
+  ## a versioned TFCONFIG with schema_version: 1 and an AWSCURRENT credential.
+  ## A new admin/OpenRouter target has AWSCURRENT and TFBOOTSTRAP on the same version,
+  ## holding api_key: null and api_key_id: "__CREATE_NEW__". A new OpenAI project
+  ## target may use the same null/key-ID marker in its six-field project payload.
+  ## Project bootstrap identity must match TFCONFIG; Lambda creates the first key.
+  ## Lambda reads TFCONFIG, never writes either Terraform-owned label, and pins configuration and
+  ## predecessor details in a Lambda-owned ROTATIONINTENT version until finish.
+  ## Provider selection comes only from settings.type; no provider field is needed.
+  ## This Lambda module never accepts a workload-key value. Legacy real-key project
+  ## bootstraps remain supported; keyless bootstrap avoids Terraform-owned credentials.
+  #
   # api_key_name: rotated-api-key # (Optional) Legacy setting ignored for API-key rotation; TFCONFIG supplies the resolved name.
   # management_api_key: # (Required for openai/openrouter) Pre-existing management key secret.
-  #   secret_arn: app/management # (Required) Existing secret name or ARN. The module resolves its ARN and KMS key automatically.
+    # secret_arn: app/management # (Required) Existing secret name or ARN. The module resolves its ARN and KMS key automatically.
   # openai: # (Required when type is openai) Organization binding for the external admin key.
-  #   organization_id: org_123 # (Required) Authoritative organization ID; must match the secret only if it declares an organization_id.
+    # organization_id: org_123 # (Required) Authoritative organization ID; must match the secret only if it declares an organization_id.
+  ## OpenRouter external keys are not supported: never put an external API key in Terraform inputs.
+  #
   # openrouter: # (Optional when type is openrouter) Legacy inputs ignored by the OpenRouter Lambda; TFCONFIG is authoritative.
-  #   limit: 10.0 # (Optional) Legacy setting ignored; resolved limit comes from TFCONFIG.
-  #   limit_reset: daily # (Optional) Legacy setting ignored; resolved reset interval comes from TFCONFIG.
-  #   include_byok_in_limit: false # (Optional) Legacy setting ignored; resolved BYOK option comes from TFCONFIG.
-  #   expires_at: "2027-01-01T00:00:00Z" # (Optional) Legacy setting ignored; resolved expiration comes from TFCONFIG.
-  #   workspace_id: 00000000-0000-0000-0000-000000000000 # (Optional) Legacy setting ignored; resolved workspace comes from TFCONFIG.
-  #   creator_user_id: user_123 # (Optional) Legacy setting ignored; resolved creator comes from TFCONFIG.
-  # OpenRouter external keys are not supported: never put an external API key in Terraform inputs.
-  log_retention_days: 14 # (Optional) CloudWatch Logs retention in days. Default: 14.
-  logging: # (Optional) Lambda advanced logging configuration.
-    log_format: JSON # (Optional) Log output format. Valid values: JSON, Text. Default: JSON.
-    application_log_level: INFO # (Optional) Application log threshold. Valid values: TRACE, DEBUG, INFO, WARN, ERROR, FATAL.
-    system_log_level: INFO # (Optional) System log threshold. Valid values: DEBUG, INFO, WARN.
-  environment: # (Optional) Additional Lambda environment variables.
-    variables:
-      - name: EXTRA_CA_CERTS # (Required) Environment variable name.
-        value: /opt/certs/custom-ca.pem # (Required) Environment variable value.
-  allowed_secrets: # (Optional for database types; required for API-key types) Secrets Manager target secret ARNs the rotation function may read and update.
-    - arn:aws:secretsmanager:us-east-1:111122223333:secret:app/postgres-credentials-AbCdEf
-  allowed_kms: # (Optional) KMS key ARNs used to decrypt the allowed secrets.
-    - arn:aws:kms:us-east-1:111122223333:key/12345678-1234-1234-1234-123456789012
-  iam: # (Optional) Additional IAM policy statements to attach to the Lambda execution role.
-    statements:
-      - effect: Allow # (Required) IAM statement effect.
-        action: # (Required) IAM actions to allow or deny.
-          - rds-db:connect
-        resource: # (Required) ARNs the statement applies to.
-          - arn:aws:rds-db:us-east-1:111122223333:dbuser:db-ABCDEFGHIJKLMNOP/app_user
+    # limit: 10.0 # (Optional) Legacy setting ignored; resolved limit comes from TFCONFIG.
+    # limit_reset: daily # (Optional) Legacy setting ignored; resolved reset interval comes from TFCONFIG.
+    # include_byok_in_limit: false # (Optional) Legacy setting ignored; resolved BYOK option comes from TFCONFIG.
+    # expires_at: "2027-01-01T00:00:00Z" # (Optional) Legacy setting ignored; resolved expiration comes from TFCONFIG.
+    # workspace_id: 00000000-0000-0000-0000-000000000000 # (Optional) Legacy setting ignored; resolved workspace comes from TFCONFIG.
+    # creator_user_id: user_123 # (Optional) Legacy setting ignored; resolved creator comes from TFCONFIG.
+  ## For type: iam_user, the Lambda rotates IAM user access keys stored in Secrets Manager by
+  ## terraform-module-aws-iam-user-groups (secrets_rotation). Secret JSON: user_name, access_key_id,
+  ## access_key_secret, ses_smtp_password, pgp. The secret must be named .../iam-user/<user_name>.
+  ## A bootstrap secret (access_key_id null) makes the first rotation create the user's first key.
+  ## Put the IAM module secret path in allowed_secrets, e.g.
+  ## arn:aws:secretsmanager:us-east-1:111122223333:secret:/platform/test/staging/iam-user/*
+  #
+  # iam_user: # (Required when type is iam_user) IAM user access key rotation settings.
+    # allowed_users: # (Required) IAM user ARNs or ARN patterns whose access keys the Lambda may create, deactivate and delete. Prefer a path-scoped pattern.
+      # - arn:aws:iam::111122223333:user/service/*
+    # previous_key_action: deactivate # (Optional) What finishSecret does with the superseded key. Valid values: deactivate, delete, keep (stays Active until the next rotation deletes it). Default: deactivate.
+    # test_max_attempts: 10 # (Optional) testSecret attempts while IAM propagates the new key. Default: 10.
+    # test_delay_seconds: 5 # (Optional) Seconds between testSecret attempts. Default: 5.
+  # log_retention_days: 14 # (Optional) CloudWatch Logs retention in days. Default: 14.
+  # logging: # (Optional) Lambda advanced logging configuration.
+    # log_format: JSON # (Optional) Log output format. Valid values: JSON, Text. Default: JSON.
+    # application_log_level: INFO # (Optional) Application log threshold. Valid values: TRACE, DEBUG, INFO, WARN, ERROR, FATAL.
+    # system_log_level: INFO # (Optional) System log threshold. Valid values: DEBUG, INFO, WARN.
+  # environment: # (Optional) Additional Lambda environment variables.
+    # variables:
+      # - name: EXTRA_CA_CERTS # (Required) Environment variable name.
+        # value: /opt/certs/custom-ca.pem # (Required) Environment variable value.
+  # allowed_secrets: # (Optional for database types; required for API-key types and iam_user) Secrets Manager target secret ARNs the rotation function may read and update.
+    # - arn:aws:secretsmanager:us-east-1:111122223333:secret:app/postgres-credentials-AbCdEf
+  # allowed_kms: # (Optional) KMS key ARNs used to decrypt the allowed secrets.
+    # - arn:aws:kms:us-east-1:111122223333:key/12345678-1234-1234-1234-123456789012
+  # iam: # (Optional) Additional IAM policy statements to attach to the Lambda execution role.
+    # statements:
+      # - effect: Allow # (Required) IAM statement effect.
+        # action: # (Required) IAM actions to allow or deny.
+          # - rds-db:connect
+        # resource: # (Required) ARNs the statement applies to.
+          # - arn:aws:rds-db:us-east-1:111122223333:dbuser:db-ABCDEFGHIJKLMNOP/app_user
 
-# VPC configuration — only used when vpc_module_enabled=false during scaffold.
-# When vpc_module_enabled=true (default), subnets are sourced from the VPC dependency block.
-vpc:
-  enabled: false # (Optional) Attach the Lambda function to a VPC. Default: false.
-  subnets: # (Required when vpc.enabled is true) Private subnet IDs for Lambda ENIs.
-    - subnet-0123456789abcdef0
-    - subnet-0fedcba9876543210
-  create_security_group: true # (Optional) Create a dedicated security group for the Lambda. Default: false.
-  security_groups: # (Required when vpc.enabled is true and create_security_group is false) Existing security group IDs to attach.
-    - sg-0123456789abcdef0
+## VPC configuration, only used when vpc_module_enabled=false during scaffold.
+## When vpc_module_enabled=true (default), the vpc block in the generated terragrunt.hcl is
+## auto-wired from the VPC module dependency and this section is not used.
+#
+# vpc:
+  # enabled: false # (Optional) Attach the Lambda function to a VPC. Default: false.
+  # subnets: # (Required when vpc.enabled is true) Private subnet IDs for Lambda ENIs.
+    # - subnet-0123456789abcdef0
+    # - subnet-0fedcba9876543210
+  # create_security_group: true # (Optional) Create a dedicated security group for the Lambda. Default: false.
+  # security_groups: # (Required when vpc.enabled is true and create_security_group is false) Existing security group IDs to attach.
+    # - sg-0123456789abcdef0
 ```
 
 **OpenAI and OpenRouter key rotation**
@@ -353,6 +369,29 @@ OpenAI emits INFO logs for step start, actions, and successful completion. Use t
 
 API-key rotation also requires outbound HTTPS access to `api.openai.com` or `openrouter.ai`. If the Lambda is attached to private VPC subnets, provide NAT or equivalent egress.
 
+**IAM user access key rotation**
+
+`settings.type: iam_user` rotates IAM user access keys that [terraform-module-aws-iam-user-groups](https://github.com/cloudopsworks/terraform-module-aws-iam-user-groups) stores in Secrets Manager. That module enables it per key (`users[*].access_keys[*].rotation`) or module-wide (`secrets_rotation`), selects a predefined period (`weekly`, `biweekly`, `monthly`, `bimonthly`, `quarterly`, `semiannual`, `annual`) or a `rate()`/`cron()` expression, and points the schedule at this module's `lambda_arn` output. The secret JSON is `{"user_name", "access_key_id", "access_key_secret", "ses_smtp_password", "pgp"}`. The secret must be named `.../iam-user/<user_name>`: the Lambda takes the IAM user from the secret **name**, never from its value, and rejects a value whose `user_name` disagrees.
+
+| Step | What the Lambda does |
+|------|----------------------|
+| `createSecret` | If the user already has two keys, deletes one that some version of this secret recorded (Inactive first, never `AWSCURRENT`, never a key issued elsewhere), then creates a new key, derives its SES SMTP password, and stores it as `AWSPENDING`. A bootstrap secret (`access_key_id: null`) creates the user's first key. If storing fails and the version was not written, the new key is deleted. |
+| `setSecret` | Nothing: IAM keys are active on creation. |
+| `testSecret` | Calls `sts:GetCallerIdentity` with the new key, retrying while IAM propagates it (`test_max_attempts` × `test_delay_seconds`), and checks the caller is the expected user. |
+| `finishSecret` | Moves `AWSCURRENT` to the new version, then applies `previous_key_action` to the superseded key: `deactivate` (default), `delete`, or `keep` (stays Active until the next rotation deletes it). With `deactivate` or `delete`, consumers that cache credentials fail until they re-read the secret; choose `keep` for them. |
+
+Access is fenced three ways:
+
+| Fence | Effect |
+|-------|--------|
+| `settings.allowed_secrets` | Secrets the Lambda may read and write. Use the IAM module path, `arn:aws:secretsmanager:<region>:<account>:secret:/<org_unit>/<environment_name>/<environment_type>/iam-user/*`. The module adds an explicit Deny on `*/iam-user/console-password/*`, so that pattern never exposes console passwords. |
+| `settings.iam_user.allowed_users` (required) | IAM users whose keys the Lambda may list, create, deactivate and delete. Keep it narrow, for example a dedicated IAM path such as `user/service/*`. |
+| Secret name binding | The secret `.../iam-user/<user>` can only rotate `<user>`. Writing a value cannot redirect the Lambda; the residual risk is someone able to *create* a secret named after another allowed user inside `allowed_secrets`, so restrict `secretsmanager:CreateSecret` on that path. Write access to `.../iam-user/<user>` still means control over that user's keys: treat `PutSecretValue` on it like `iam:*AccessKey` on the user. |
+
+The default timeout for `iam_user` is 120 seconds, and the plan fails if `settings.timeout` is shorter than `test_max_attempts × test_delay_seconds + 30`. A VPC-attached Lambda needs routes to IAM, STS and Secrets Manager; interface endpoints come from `terraform-aws-vpc-setup`.
+
+**Recovery.** If the Lambda is stopped between creating a key and storing it (timeout, crash), the user ends up with a key no secret recorded, and later rotations refuse to run (`none of them was issued through secret ...`). Delete that key by hand (`aws iam list-access-keys` / `aws iam delete-access-key`) and retry the rotation.
+
 ## Quick Start
 
 1. Create and enter the target deployment directory:
@@ -365,9 +404,10 @@ API-key rotation also requires outbound HTTPS access to `api.openai.com` or `ope
    terragrunt scaffold github.com/cloudopsworks/terraform-module-aws-secrets-rotation-lambda-setup
    ```
 3. Answer the scaffold prompts (`vpc_module_enabled`, `vpc_module_path`, `vpc_subnet_type`) to configure VPC dependency injection.
-4. Edit `inputs.yaml` — select a database engine, `openai`, or `openrouter`; configure `allowed_secrets` and `allowed_kms`, and adjust `vpc` settings if not using module injection.
+4. Edit `inputs.yaml` — select a database engine, `openai`, `openrouter`, or `iam_user`; configure `allowed_secrets` and `allowed_kms`, and adjust `vpc` settings if not using module injection.
 5. Run `terragrunt hcl fmt`, then `terragrunt plan` and `terragrunt apply` from the unit directory.
-6. For API-key rotation, provide an existing populated management secret name or ARN, seed the separate target secret outside Terraform, then enable the target secret's rotation schedule. Confirm workload-key read scope and outbound HTTPS egress before the first rotation.
+6. For `iam_user`, pass this module's `lambda_arn` output to `secrets_rotation.lambda_arn` in terraform-module-aws-iam-user-groups.
+7. For API-key rotation, provide an existing populated management secret name or ARN, seed the separate target secret outside Terraform, then enable the target secret's rotation schedule. Confirm workload-key read scope and outbound HTTPS egress before the first rotation.
 
 
 ## Examples
@@ -436,6 +476,19 @@ settings:
     - arn:aws:secretsmanager:us-east-1:111122223333:secret:app/openrouter-workload-AbCdEf
 ```
 
+**IAM user access keys** — pairs with `secrets_rotation` in terraform-module-aws-iam-user-groups.
+
+```yaml
+settings:
+  type: iam_user
+  allowed_secrets:
+    - arn:aws:secretsmanager:us-east-1:111122223333:secret:/platform/prod/production/iam-user/*
+  iam_user:
+    allowed_users:
+      - arn:aws:iam::111122223333:user/service/*
+    previous_key_action: deactivate
+```
+
 
 
 ## Makefile Targets
@@ -479,6 +532,7 @@ Available targets:
 | [aws_iam_role_policy.allowed_kms](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_iam_role_policy.allowed_secrets](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_iam_role_policy.custom](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
+| [aws_iam_role_policy.iam_user_access_keys](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_iam_role_policy.lambda_function_logs](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_iam_role_policy.management_api_key](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_iam_role_policy.management_api_key_kms](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
@@ -494,11 +548,13 @@ Available targets:
 | [aws_iam_policy_document.allowed_secrets](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.assume_role](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.custom](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
+| [aws_iam_policy_document.iam_user_access_keys](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.lambda_function_logs](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.management_api_key](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.management_api_key_kms](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.vpc_ec2](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_kms_key.management_api_key](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/kms_key) | data source |
+| [aws_partition.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/partition) | data source |
 | [aws_region.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/region) | data source |
 | [aws_secretsmanager_secret.management_api_key](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/secretsmanager_secret) | data source |
 | [aws_subnet.lambda_sub](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/subnet) | data source |

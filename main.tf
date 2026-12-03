@@ -9,12 +9,18 @@
 
 locals {
   api_key_rotation      = contains(["openai", "openrouter"], var.settings.type)
+  iam_user_rotation     = var.settings.type == "iam_user"
+  password_rotation     = !local.api_key_rotation && !local.iam_user_rotation
   management_secret_id  = try(trimspace(var.settings.management_api_key.secret_arn), null)
   management_secret_arn = local.api_key_rotation ? data.aws_secretsmanager_secret.management_api_key[0].arn : null
   multi_user            = try(var.settings.multi_user, false)
   golang_build          = local.pip_map[var.settings.type] == "[golang]"
   python_version        = tostring(coalesce(try(var.settings.python_version, null), "3.15"))
-  lambda_runtime        = local.golang_build ? "provided.al2023" : "python${local.python_version}"
+  # IAM key rotation waits for the new key to propagate during testSecret, so it gets a longer default.
+  lambda_timeout            = try(var.settings.timeout, local.iam_user_rotation ? 120 : 60)
+  iam_user_test_budget      = try(var.settings.iam_user.test_max_attempts, 10) * try(var.settings.iam_user.test_delay_seconds, 5)
+  iam_user_timeout_headroom = 30
+  lambda_runtime            = local.golang_build ? "provided.al2023" : "python${local.python_version}"
   # AL2023-based runtimes ship glibc 2.34, so both legacy manylinux2014 and newer manylinux_2_28 wheels load.
   pip_platforms       = ["manylinux_2_28_x86_64", "manylinux2014_x86_64"]
   function_name       = "secrets-rotation-${var.settings.type}-${local.system_name}${local.multi_user == true ? "-multiuser" : ""}"
@@ -30,6 +36,7 @@ locals {
     db2          = "python-ibmdb"
     openai       = "[stdlib]"
     openrouter   = "[stdlib]"
+    iam_user     = "[stdlib]"
   }
   openrouter_key_options = {
     for key, value in try(var.settings.openrouter, {}) : key => value
@@ -38,7 +45,12 @@ locals {
   variables = merge(
     { for item in try(var.settings.environment.variables, []) : item.name => item.value },
     { SECRETS_MANAGER_ENDPOINT = "https://secretsmanager.${data.aws_region.current.region}.amazonaws.com" },
-    !local.api_key_rotation && try(var.settings.password_length, -1) >= 24 ? { PASSWORD_LENGTH = tostring(var.settings.password_length) } : {},
+    local.password_rotation && try(var.settings.password_length, -1) >= 24 ? { PASSWORD_LENGTH = tostring(var.settings.password_length) } : {},
+    local.iam_user_rotation ? {
+      PREVIOUS_KEY_ACTION = try(var.settings.iam_user.previous_key_action, "deactivate")
+      TEST_MAX_ATTEMPTS   = tostring(try(var.settings.iam_user.test_max_attempts, 10))
+      TEST_DELAY_SECONDS  = tostring(try(var.settings.iam_user.test_delay_seconds, 5))
+    } : {},
     local.api_key_rotation ? merge({
       API_PROVIDER          = var.settings.type
       MANAGEMENT_SECRET_ARN = local.management_secret_arn
@@ -129,7 +141,7 @@ resource "aws_lambda_function" "this" {
   filename         = local.archive_file_name
   source_code_hash = local.files_base64sha256
   memory_size      = try(var.settings.memory_size, 128)
-  timeout          = try(var.settings.timeout, 60)
+  timeout          = local.lambda_timeout
   publish          = true
   lifecycle {
     precondition {
@@ -147,6 +159,22 @@ resource "aws_lambda_function" "this" {
     precondition {
       condition     = !local.api_key_rotation || length(try(var.settings.allowed_secrets, [])) > 0
       error_message = "API key rotation requires the target secret ARN in settings.allowed_secrets."
+    }
+    precondition {
+      condition     = !local.iam_user_rotation || !local.multi_user
+      error_message = "IAM user access key rotation alternates the user's two key slots; set settings.multi_user to false."
+    }
+    precondition {
+      condition     = !local.iam_user_rotation || length(try(var.settings.allowed_secrets, [])) > 0
+      error_message = "IAM user access key rotation requires the target secret ARNs (or an ARN pattern) in settings.allowed_secrets."
+    }
+    precondition {
+      condition     = !local.iam_user_rotation || local.lambda_timeout >= local.iam_user_test_budget + local.iam_user_timeout_headroom
+      error_message = "settings.timeout must cover settings.iam_user.test_max_attempts x test_delay_seconds plus ${local.iam_user_timeout_headroom} seconds."
+    }
+    precondition {
+      condition     = !local.iam_user_rotation || length(try(var.settings.iam_user.allowed_users, [])) > 0
+      error_message = "IAM user access key rotation requires settings.iam_user.allowed_users: the IAM user ARNs (or ARN patterns) whose keys the Lambda may manage."
     }
   }
   dynamic "vpc_config" {
@@ -169,6 +197,7 @@ resource "aws_lambda_function" "this" {
   depends_on = [
     aws_cloudwatch_log_group.logs,
     aws_iam_role_policy.allowed_secrets,
+    aws_iam_role_policy.iam_user_access_keys,
     aws_iam_role_policy.management_api_key,
     aws_iam_role_policy.management_api_key_kms,
     terraform_data.archive_file
